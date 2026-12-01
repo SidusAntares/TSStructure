@@ -46,12 +46,13 @@ def cut_gap(dates, index):
     return float((dates[index - 1] + dates[index]) / 2)
 
 
-def dtw(a, b):
+def dtw(a, b, *, return_path=False):
     """RMS feature distance along a length-normalized Sakoe–Chiba band."""
     n, m = len(a), len(b)
     costs = ((a[:, None] - b[None]) ** 2).mean(-1)
     dp = np.full((n + 1, m + 1), np.inf)
     steps = np.zeros((n + 1, m + 1), dtype=int)
+    parents = {} if return_path else None
     dp[0, 0] = 0.
     for i in range(1, n + 1):
         center = 1 + (i - 1) * (m - 1) / max(1, n - 1)
@@ -60,7 +61,17 @@ def dtw(a, b):
             parent = min(((i - 1, j - 1), (i - 1, j), (i, j - 1)), key=dp.__getitem__)
             dp[i, j] = dp[parent] + costs[i - 1, j - 1]
             steps[i, j] = steps[parent] + 1
-    return float(np.sqrt(dp[n, m] / max(1, steps[n, m])))
+            if parents is not None:
+                parents[i, j] = parent
+    distance = float(np.sqrt(dp[n, m] / max(1, steps[n, m])))
+    if parents is None:
+        return distance
+    path = []
+    i, j = n, m
+    while i and j:
+        path.append((i-1, j-1))
+        i, j = parents[i, j]
+    return distance, np.asarray(path[::-1], dtype=np.int64)
 
 
 def region(left, right):
@@ -75,12 +86,25 @@ def match_segment(shape, left, right, prototypes, settings=SETTINGS):
         if not all(bounds[0] - 21 <= day <= bounds[2] + 21
                    for day, bounds in zip((left, right), p['bounds'])):
             continue
+        if not valid_duration(left, right, p, settings):
+            continue
         if max(len(shape), len(p['shape'])) > 2 * min(len(shape), len(p['shape'])):
             continue
         distance = dtw(shape, p['shape'])
         if distance <= settings['dtw_limit']:
             matches.append((distance, p['id']))
     return min(matches)[1] if matches else None
+
+
+def representative_member(members):
+    # Approximate the medoid within a bounded pool of actual cluster members.
+    panel = [members[i] for i in np.linspace(0, len(members)-1, min(12, len(members)), dtype=int)]
+    costs = np.zeros(len(panel))
+    for i, a in enumerate(panel):
+        for j, b in enumerate(panel[:i]):
+            costs[i] += (distance := dtw(a['shape'], b['shape']))
+            costs[j] += distance
+    return panel[int(costs.argmin())]
 
 
 def cluster_selected(records, eligible_dates, previous, settings=SETTINGS):
@@ -112,20 +136,21 @@ def cluster_selected(records, eligible_dates, previous, settings=SETTINGS):
         frequency = len(supporting) / max(1, len(eligible))
         if len(supporting) < settings['min_support_count'] or frequency < settings['min_support']:
             continue
-        # Approximate the medoid within a bounded pool of actual cluster members.
-        panel = [members[i] for i in np.linspace(0, len(members)-1, min(12, len(members)), dtype=int)]
-        costs = np.zeros(len(panel))
-        for i, a in enumerate(panel):
-            for j, b in enumerate(panel[:i]):
-                costs[i] += (distance := dtw(a['shape'], b['shape']))
-                costs[j] += distance
-        representative = panel[int(costs.argmin())]
+        representative = representative_member(members)
         cluster.update(shape=representative['shape'], medoid_parcel=representative['parcel'],
                        medoid_bounds=representative['bounds'], bounds=bounds.tolist(),
                        frequency=frequency, eligible=len(eligible), supporting=supporting)
         ranked[cluster['region']].append(cluster)
     return [p for group in ranked.values()
             for p in sorted(group, key=lambda p: (-p['frequency'], p['id']))[:settings['top_k']]]
+
+
+def valid_duration(left, right, prototype, settings):
+    if 'duration' not in prototype:
+        return True
+    low, _, high = prototype['duration']
+    slack = settings['boundary_slack']
+    return low-slack <= right-left <= high+slack
 
 
 def prototype_windows(dates, start, stop, prototype, settings=SETTINGS):
@@ -137,7 +162,8 @@ def prototype_windows(dates, start, stop, prototype, settings=SETTINGS):
              and (i == stop or dates[i] > dates[i-1])]
     left = sorted(left, key=lambda i: abs(dates[i]-lm))[:3]
     right = sorted(right, key=lambda i: abs(dates[i-1]-rm))[:3]
-    return [(a, b) for a in left for b in right]
+    return [(a, b) for a in left for b in right
+            if a < b and valid_duration(dates[a], dates[b-1], prototype, settings)]
 
 
 def split_cuts(dates, shape, cuts, prototypes, min_size):
@@ -276,15 +302,19 @@ class SourceRefinement:
         self.panel = [i for y in np.unique(labels) for i in
                       rng.permutation(np.flatnonzero(labels == y))[:self.settings['reference_per_class']]]
 
-    def views(self, model, indices, dataset=None):
+    def views(self, model, indices, dataset=None, *, adapted=True):
         cfg = self.config
         dataset = self.dataset if dataset is None else dataset
         loader = DataLoader(FixedViews(dataset, indices, cfg.seed), batch_size=48,
                             num_workers=cfg.num_workers, generator=torch.Generator().manual_seed(cfg.seed))
         for sample in loader:
             x, mask, extra = (sample[key].to(cfg.device) for key in ('pixels', 'valid_pixels', 'extra'))
-            yield (sample['parcel_index'].tolist(), sample['label'].tolist(),
-                   sample['positions'].to(cfg.device), model.spatial_encoder(x, mask, extra))
+            dates = sample['positions'].to(cfg.device)
+            features = model.spatial_encoder(x, mask, extra)
+            adapter = getattr(model, 'adapter', None)
+            if adapted and adapter is not None:
+                features = model.adapt_features(features, dates, domain='source')
+            yield sample['parcel_index'].tolist(), sample['label'].tolist(), dates, features
 
     @torch.no_grad()
     def initialize(self, model):
@@ -314,7 +344,7 @@ class SourceRefinement:
                 yield parcel, y, dates[i], features[i], boundaries, gates[i, :n], probs[i, :n]
 
     @torch.no_grad()
-    def fit_bank(self, model, selector):
+    def fit_bank(self, model, selector, *, with_radius=False):
         panel = [(p, y, dates.cpu().numpy(), features.cpu().numpy(), cuts, gates, probs)
                  for p, y, dates, features, cuts, gates, probs in self.selections(model, selector, self.panel)]
         if self.bank is None:
@@ -333,8 +363,17 @@ class SourceRefinement:
                     records[y].append(dict(parcel=parcel, shape=projected[a:b],
                                            bounds=[float(dates[a]), float(dates[b-1])]))
         previous = self.bank['classes']
-        self.bank['classes'] = {y: cluster_selected(records[y], dates, previous.get(y, []), self.settings)
-                                for y, dates in eligible.items()}
+        if getattr(self.config, 'global_shapelets', False):
+            from utils.global_shapelets import cluster_global_shapelets
+            self.bank['global_prototypes'], self.bank['classes'] = cluster_global_shapelets(
+                records, eligible, self.bank.get('global_prototypes', []), self.settings, self.config.seed,
+                with_radius=with_radius)
+            print('GLOBAL_SHAPELETS|' + json.dumps(dict(
+                prototypes=len(self.bank['global_prototypes']),
+                modes_by_class={y: len(p) for y, p in self.bank['classes'].items()})), flush=True)
+        else:
+            self.bank['classes'] = {y: cluster_selected(records[y], dates, previous.get(y, []), self.settings)
+                                    for y, dates in eligible.items()}
 
     @torch.no_grad()
     def update(self, model, selector):
@@ -478,6 +517,8 @@ class SourceRefinement:
 def serializable(value):
     if isinstance(value, np.ndarray):
         return value.tolist()
+    if isinstance(value, np.generic):
+        return value.item()
     if isinstance(value, dict):
         return {k: serializable(v) for k, v in value.items()}
     if isinstance(value, list):
@@ -492,4 +533,7 @@ def restore_bank(bank):
     for prototypes in bank['classes'].values():
         for p in prototypes:
             p['shape'] = np.asarray(p['shape'], dtype=np.float32)
+    for p in bank.get('global_prototypes', []):
+        p['shape'] = np.asarray(p['shape'], dtype=np.float32)
+        p['class_stats'] = {int(key): value for key, value in p['class_stats'].items()}
     return bank

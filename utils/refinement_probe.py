@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 import hashlib
 import json
+import os
 
 import numpy as np
 import torch
@@ -12,7 +13,7 @@ from utils.source_segment_refinement import (
     prototype_windows, ranges_for, selector_state, split_cuts,
 )
 from utils.segment_structure import segment_pelt
-from utils.guided_segment_refinement import guided_merge, match_shapelets, split_matches
+from utils.guided_segment_refinement import complete_window, guided_merge, match_shapelets, split_matches
 
 
 def reference_window(dates, shape, prototype, min_size):
@@ -28,18 +29,49 @@ def reference_window(dates, shape, prototype, min_size):
     return None
 
 
-def complete_window(window, selected):
-    a, b = window
-    for left, right in selected:
-        overlap = max(0, min(b, right)-max(a, left))
-        union = b-a + right-left - overlap
-        if overlap >= .9*(b-a) and overlap >= .5*union:
-            return True
-    return False
-
-
 def matched_pair_counts(groups):
     return sum(n*(n-1)//2 for n in groups.values())
+
+
+def explain_merge_window(window, selected, geometry, final, trace, matches, tolerance):
+    before, fixed_gates, after = (complete_window(window, spans) for spans in (selected, geometry, final))
+    relevant = [attempt for attempt in trace if complete_window(window, [attempt['span']])]
+    accepted = next((attempt['kind'] for attempt in trace if attempt['reason'] == 'accepted'), None)
+    result = dict(before=before, fixed_gates=fixed_gates, after=after, merge_kind=accepted, candidates=relevant)
+    if not before:
+        reasons = Counter()
+        if any(item['reason'] in ('accepted', 'loss_rejected') for item in relevant):
+            reasons['evaluated_loss'] += 1
+        if any(item['reason'] == 'accepted' for item in relevant):
+            reasons['accepted_repair_candidate'] += 1
+        for attempt in relevant:
+            kind, reason = attempt['kind'], attempt['reason']
+            if reason == 'blocked':
+                reasons.update(f'{kind}:{blocker}' for blocker in attempt['blockers'])
+            else:
+                reasons[f'{kind}:{reason}'] += 1
+            if reason == 'loss_rejected':
+                focal = attempt['focal']
+                total = attempt['total']
+                best = int(np.argmin(total))
+                if focal[0] - min(focal) > tolerance + 1e-7:
+                    attribution = 'focal_alone_rejects'
+                elif focal[best] < focal[0] - 1e-7:
+                    attribution = 'focal_and_coverage'
+                else:
+                    attribution = 'coverage_overrides_focal'
+                reasons[f'{kind}:{attribution}'] += 1
+        if not relevant:
+            reasons['no_visited_repair_candidate'] += 1
+            if not any(min(window[1], m.stop) > max(window[0], m.start) for m in matches):
+                reasons['no_current_match_overlap'] += 1
+            else:
+                for attempt in trace:
+                    a, b = attempt['span']
+                    if attempt['kind'] == 'guided' and min(window[1], b) > max(window[0], a):
+                        reasons[f"overlapping_guided:{attempt['reason']}"] += 1
+        result['reasons'] = dict(reasons)
+    return result
 
 
 class RefinementProbe:
@@ -51,6 +83,7 @@ class RefinementProbe:
                         for i in rng.permutation(np.flatnonzero(labels == y))[:24]]
         self.batches, self.cuts, self.targets, self.protected = [], {}, {}, {}
         self.guided = getattr(config, 'shapelet_guided_merge', False)
+        self.diagnose_merge = self.guided and os.environ.get('MERGE_DIAGNOSTIC') == '1'
         self.settings = dict(SETTINGS, **getattr(config, 'refinement_options', {}))
         self.matches = {}
         self.history, self.previous = [], {}
@@ -72,7 +105,8 @@ class RefinementProbe:
                 if self.guided:
                     matches = match_shapelets(day, shape, prototypes, self.config.pelt_min_size, self.settings)
                     self.matches[parcel] = matches
-                    targets = {m.prototype: (m.start, m.stop) for m in matches}
+                    targets = {(m.prototype, m.mode) if m.mode >= 0 else m.prototype: (m.start, m.stop)
+                               for m in matches}
                 else:
                     for p in prototypes:
                         window = reference_window(day, shape, p, self.config.pelt_min_size)
@@ -113,17 +147,59 @@ class RefinementProbe:
                     self.cuts[parcel] = np.sort(np.r_[cuts, added])
                     self.protected[parcel] = added
         else:
+            diagnostics = {}
             for parcel, y, dates, features, cuts, gates, probs in self.selections(model, selector):
+                trace = [] if self.diagnose_merge and self.targets[parcel] else None
                 if self.guided:
                     removed, _ = guided_merge(model, features, dates, y, cuts, gates, self.protected[parcel],
-                                              self.matches[parcel], self.config.focal_loss_gamma, self.settings)
+                                              self.matches[parcel], self.config.focal_loss_gamma, self.settings,
+                                              **({'trace': trace} if trace is not None else {}))
                 else:
                     removed = merge_cuts(model, features, dates, y, cuts, gates, probs,
                                          self.protected[parcel], self.config.focal_loss_gamma)
                 self.cuts[parcel] = cuts[~np.isin(cuts, removed)]
+                if trace is not None:
+                    day = dates.cpu().numpy()
+                    points = gates[calendar_labels(day, cuts)]
+                    selected = [span for span, gate in zip(ranges_for(day, cuts), gates) if gate]
+                    geometry = [(a, b) for a, b in ranges_for(day, self.cuts[parcel]) if points[a:b].all()]
+                    diagnostics[parcel] = (selected, geometry, trace)
+            if self.diagnose_merge:
+                self.write_merge_diagnostic(model, selector, diagnostics, round_index, epoch)
         self.phase, self.round_index, self.edit_epoch = phase, round_index, epoch
         self.previous.clear()
         self.record(model, selector, epoch)
+
+    def write_merge_diagnostic(self, model, selector, diagnostics, round_index, epoch):
+        counts, causes, attempts = Counter(), Counter(), Counter()
+        transitions_by_merge = Counter()
+        log = self.folder/f'merge_diagnostic_round{round_index}.jsonl'
+        with log.open('w', encoding='utf-8') as out:
+            for parcel, y, dates, _, cuts, gates, _ in self.selections(model, selector):
+                if parcel not in diagnostics:
+                    continue
+                selected, geometry, trace = diagnostics[parcel]
+                final = [span for span, gate in zip(ranges_for(dates.cpu().numpy(), cuts), gates) if gate]
+                matches = self.matches[parcel]
+                for item in trace:
+                    attempts[f"{item['kind']}:{item['reason']}"] += 1
+                windows = []
+                for prototype, window in self.targets[parcel].items():
+                    row = explain_merge_window(window, selected, geometry, final, trace, matches,
+                                               self.settings['merge_tolerance'])
+                    windows.append(dict(prototype=prototype, window=window, **row))
+                    status = ''.join(str(int(row[key])) for key in ('before', 'fixed_gates', 'after'))
+                    counts[status] += 1
+                    transitions_by_merge[f"{row['merge_kind'] or 'none'}:{status}"] += 1
+                    causes.update(row.get('reasons', {}).keys())
+                out.write(json.dumps(dict(parcel=parcel, label=y, windows=windows, trace=trace)) + '\n')
+        report = dict(round=round_index, epoch=epoch, reference_sha256=self.reference_sha256,
+                      windows=sum(counts.values()), transitions=dict(counts),
+                      transitions_by_merge=dict(transitions_by_merge),
+                      incomplete_window_causes=dict(causes), attempts=dict(attempts))
+        (self.folder/f'merge_diagnostic_round{round_index}.json').write_text(
+            json.dumps(report, indent=2), encoding='utf-8')
+        print('MERGE_DIAGNOSTIC|' + json.dumps(report), flush=True)
 
     @torch.no_grad()
     def record(self, model, selector, epoch):

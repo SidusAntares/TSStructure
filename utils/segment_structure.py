@@ -133,7 +133,9 @@ def _classify_retained_observations(model, selector, features, positions, segmen
 
 def structure_forward(model, selector, pixels, mask, positions, extra, variant='attention',
                       deterministic=False, full_loss=True, penalty=.1, min_size=3,
-                      penalty_mode='per_observation', unified=False, segments_override=None):
+                      penalty_mode='per_observation', unified=False, segments_override=None,
+                      delete_stop_labels=None, delete_stop_ratio=0., delete_stop_diagnose=False,
+                      combination_labels=None, combination_uda=None, domain='target', combination_rank=False):
     """One PSE pass, with an opt-in unified Keep-only training path.
 
     unified=True uses original attention dropout and one normal backend BN/dropout
@@ -155,16 +157,38 @@ def structure_forward(model, selector, pixels, mask, positions, extra, variant='
     else:
         selected_extra = None if extra is None else extra[:, None].expand(-1, pixels.size(1), -1)[valid]
         selected = model.spatial_encoder(pixels[valid][:, None], mask[valid][:, None], selected_extra)
-        features = selected.new_zeros(*pixels.shape[:2], selected.size(-1))
+        features = selected.new_zeros((*pixels.shape[:2], selected.size(-1)))
         features[valid] = selected[:, 0]
         attention_mask = valid
+    raw_features = features
+    shapelet_route = bool(combination_uda and combination_uda.startswith('shapelet_'))
+    adapter = getattr(model, 'adapter', None)
+    if adapter is not None:
+        features = model.adapt_features(features, positions, attention_mask, domain=domain)
     encoder = model.temporal_encoder
     if getattr(selector, 'protocol', None) in DROP_PROTOCOLS:
         if variant != 'inshape':
             raise ValueError('Dropping observations before LTAE requires the pure-content variant')
         segments = segments_override
         if segments is None:
-            segments = segment_pelt(features, valid, penalty=penalty, min_size=min_size, penalty_mode=penalty_mode)
+            segments = segment_pelt(raw_features if shapelet_route else features, valid,
+                                    penalty=penalty, min_size=min_size, penalty_mode=penalty_mode)
+        if getattr(selector, 'is_combination', False):
+            from utils.segment_combinations import forward
+            ndvi = None
+            if combination_uda in ('baseline', 'event'):
+                from utils.segment_event_uda import observed_ndvi
+                ndvi = observed_ndvi(pixels, mask)
+            full_logits, keep_logits, info = forward(model, selector, features, positions, segments,
+                           labels=combination_labels, full=full_loss,
+                           ndvi=ndvi, intervene=combination_uda == 'event', rank=combination_rank)
+            if shapelet_route:
+                info['raw_features'] = raw_features
+            return full_logits, keep_logits, info
+        if getattr(selector, 'is_delete_stop', False):
+            from utils.segment_delete_stop import forward
+            return forward(model, selector, features, positions, segments, labels=delete_stop_labels,
+                           ratio=delete_stop_ratio, full=full_loss, diagnose=delete_stop_diagnose)
         keep, info = _classify_retained_observations(model, selector, features, positions, segments, deterministic)
         full = (model.decoder(encoder(features, positions, return_attention_scores=True,
                                       valid_time=attention_mask)[0]) if full_loss else None)

@@ -2,6 +2,7 @@ from torch.utils.data.sampler import WeightedRandomSampler
 import sklearn.metrics
 from collections import Counter
 from copy import deepcopy
+import json
 
 import numpy as np
 import torch
@@ -54,7 +55,18 @@ def _check_temporal_index_range(model, positions, applied_shift, tag):
         )
 
 
-def train_timematch(student, config, writer, val_loader, device, best_model_path, fold_num, splits):
+def load_timematch_source_weights(student, weights, *, allow_shared_init=False):
+    if (getattr(student, 'adapter_target_only', False) or allow_shared_init) and not any(
+            name.startswith('adapter.') for name in weights):
+        adapter_weights = {f'adapter.{name}': value for name, value in student.adapter.state_dict().items()}
+        student.load_state_dict({**weights, **adapter_weights})
+        return 'uda_identity'
+    student.load_state_dict(weights)
+    return 'checkpoint' if getattr(student, 'adapter', None) is not None else 'off'
+
+
+def train_timematch(student, config, writer, val_loader, device, best_model_path, fold_num, splits,
+                    *, shapelet_alignment=None, local_edit=None):
     diagnostic = None
     if getattr(config, 'diagnostic_dir', None):
         from utils.timematch_diagnostic import StudentDiagnostic
@@ -63,8 +75,17 @@ def train_timematch(student, config, writer, val_loader, device, best_model_path
 
     # Setup model
     pretrained_path = f"{config.weights}/fold_{fold_num}"
+    if shapelet_alignment is not None and not getattr(config, 'shapelet_reference_only', False):
+        pretrained_path = str(shapelet_alignment.checkpoint.parent)
     pretrained_weights = torch.load(f"{pretrained_path}/model.pt", weights_only=False)["state_dict"]
-    student.load_state_dict(pretrained_weights)
+    from utils.combination_shapelet import WHOLE_ROUTES
+    adapter_initialization = load_timematch_source_weights(student, pretrained_weights,
+        allow_shared_init=(getattr(config, 'combination_uda', None) in WHOLE_ROUTES
+                           or getattr(config, 'followup_shared', False)))
+    if getattr(student, 'adapter', None) is not None:
+        print(f'UDA_INITIALIZATION|checkpoint={pretrained_path}/model.pt|adapter={adapter_initialization}', flush=True)
+    if getattr(student, 'adapter_target_only', False) and not config.domain_specific_bn:
+        raise ValueError('Target-only Adapter routing requires separate source and target passes')
     teacher = deepcopy(student)
     student.to(device)
     teacher.to(device)
@@ -116,6 +137,8 @@ def train_timematch(student, config, writer, val_loader, device, best_model_path
             return student.forward_with_head_evidence(
                 pixels, valid_pixels, positions, extra, **evidence_options
             )
+        if getattr(student, 'adapter_target_only', False):
+            return student.forward(pixels, valid_pixels, positions, extra, domain=domain), None, None
         return student.forward(pixels, valid_pixels, positions, extra), None, None
 
     # Training setup
@@ -131,9 +154,10 @@ def train_timematch(student, config, writer, val_loader, device, best_model_path
         {'params': student.parameters()},
         {'params': imputation.imputer.parameters(), 'lr': config.imputer_lr,
          'weight_decay': config.imputer_weight_decay}]
-    if structure is not None:
+    if structure is not None and (not structure.combination_uda or structure.train_ranker):
         parameters = [{'params': student.parameters()},
-                      {'params': structure.selector.parameters(), 'lr': config.selector_lr}]
+                      {'params': filter(lambda p: p.requires_grad, structure.selector.parameters()),
+                       'lr': config.selector_lr}]
     optimizer = torch.optim.Adam(parameters, lr=config.lr, weight_decay=config.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=config.epochs * steps_per_epoch, eta_min=0)
 
@@ -144,6 +168,9 @@ def train_timematch(student, config, writer, val_loader, device, best_model_path
 
     # To evaluate how well we estimate class distribution
     log_target_labels = getattr(config, 'log_target_labels', True)
+    teacher_keep = structure is not None and getattr(config, 'teacher_keep', False)
+    combination_uda = getattr(structure, 'combination_uda', None)
+    monitor_pseudo_labels = log_target_labels or teacher_keep or bool(combination_uda)
     if log_target_labels:
         target_labels = target_loader_no_aug.dataset.get_labels()
         actual_class_distr = estimate_class_distribution(target_labels, config.num_classes)
@@ -209,9 +236,17 @@ def train_timematch(student, config, writer, val_loader, device, best_model_path
 
         if diagnostic is not None and epoch == 0:
             diagnostic.capture(0, student, source_to_target_shift, target_to_source_shift)
+        if combination_uda and epoch == 0:
+            structure.capture(0)
 
         student.train()
         teacher.eval()  # don't update BN or use dropout for teacher
+        if structure is not None:
+            structure.begin_epoch(epoch)
+        if local_edit is not None:
+            local_edit.begin_epoch(epoch, teacher, device)
+        if shapelet_alignment is not None:
+            shapelet_alignment.begin_epoch(epoch, teacher)
         if imputation is not None:
             imputation.target_probe_shift = target_to_source_shift
 
@@ -222,19 +257,44 @@ def train_timematch(student, config, writer, val_loader, device, best_model_path
             # Get pseudo labels from teacher
             pixels_t_weak, mask_t_weak, position_t_weak, extra_t_weak = to_cuda(sample_target_weak, device)
             with torch.no_grad():
-                teacher_preds = F.softmax(teacher.forward(pixels_t_weak, mask_t_weak, position_t_weak + target_to_source_shift, extra_t_weak), dim=1)
+                shifted_weak_dates = position_t_weak + target_to_source_shift
+                if teacher_keep:
+                    teacher_logits, teacher_stats = structure.teacher_classification(
+                        pixels_t_weak, mask_t_weak, shifted_weak_dates, extra_t_weak)
+                elif local_edit is None:
+                    teacher_logits = teacher.forward(pixels_t_weak, mask_t_weak, shifted_weak_dates, extra_t_weak)
+                else:
+                    weak_features = teacher.spatial_encoder(pixels_t_weak, mask_t_weak, extra_t_weak)
+                    teacher_logits = teacher.decoder(teacher.temporal_encoder(weak_features, shifted_weak_dates))
+                teacher_preds = F.softmax(teacher_logits, dim=1)
             pseudo_conf, pseudo_targets = torch.max(teacher_preds, dim=1)
             pseudo_mask = pseudo_conf > config.pseudo_threshold
+            if structure is not None and structure.target_truth:
+                pseudo_targets = sample_target_weak['label'].to(device)
+                pseudo_mask = torch.ones_like(pseudo_mask)
             num_pseudo = int(pseudo_mask.sum().item())
             if imputation is not None:
                 imputation.statistics = {}
             if structure is not None:
                 structure.reset_step()
+                if teacher_keep:
+                    structure.statistics.update({'teacher/'+k: v for k, v in teacher_stats.items()})
 
             # Update student on shifted source data and pseudo-labeled target data
             pixels_s, mask_s, position_s, extra_s = to_cuda(sample_source, device)
             source_labels = sample_source['label'].cuda(device, non_blocking=True)
             pixels_t, mask_t, position_t, extra_t = to_cuda(sample_target_strong, device)
+            calendar = getattr(structure, 'calendar', None)
+            landmarks = getattr(structure, 'landmarks', None)
+            view_rank = getattr(structure, 'view_rank', None)
+            if calendar is not None or landmarks is not None or view_rank is not None:
+                weak_inputs = (pixels_t_weak, mask_t_weak, position_t_weak, extra_t_weak)
+                strong_inputs = (pixels_t, mask_t, position_t, extra_t)
+            if calendar is not None:
+                calendar.prepare_target(weak_inputs, strong_inputs, sample_target_weak['parcel_index'].tolist(),
+                                         pseudo_mask)
+            if landmarks is not None:
+                landmarks.prepare_target(sample_target_weak['parcel_index'].tolist())
             logits_target = None
             evidence_source_logits = None
             evidence_target_logits = None
@@ -248,10 +308,22 @@ def train_timematch(student, config, writer, val_loader, device, best_model_path
                 )
                 if num_pseudo >= 2:  # at least 2 examples required for BN
                     _check_temporal_index_range(student, position_t[pseudo_mask], 0, "target")
-                    logits_target, evidence_target_logits, target_head_valid = student_forward(
-                        pixels_t[pseudo_mask], mask_t[pseudo_mask],
-                        position_t[pseudo_mask], extra_t[pseudo_mask], domain='target'
-                    )
+                    if local_edit is None:
+                        logits_target, evidence_target_logits, target_head_valid = student_forward(
+                            pixels_t[pseudo_mask], mask_t[pseudo_mask],
+                            position_t[pseudo_mask], extra_t[pseudo_mask], domain='target'
+                        )
+                    else:
+                        dates = position_t[pseudo_mask]
+                        features = student.spatial_encoder(pixels_t[pseudo_mask], mask_t[pseudo_mask],
+                                                           extra_t[pseudo_mask])
+                        runner_up = teacher_preds[pseudo_mask].topk(2, dim=1).indices[:, 1]
+                        top2 = torch.stack((pseudo_targets[pseudo_mask], runner_up), dim=1)
+                        delta, applied = local_edit.delta(features, dates, weak_features[pseudo_mask],
+                                                          position_t_weak[pseudo_mask], top2,
+                                                          target_to_source_shift)
+                        logits_target = student.decoder(student.temporal_encoder(features + delta, dates))
+                        local_edit.record_target_loss(logits_target, pseudo_targets[pseudo_mask], applied, criterion)
             else:
                 _check_temporal_index_range(student, position_s, source_to_target_shift, "source")
                 if num_pseudo > 0:
@@ -296,8 +368,43 @@ def train_timematch(student, config, writer, val_loader, device, best_model_path
             if logits_target is not None:
                 loss_target = criterion(logits_target, pseudo_targets[pseudo_mask])
             loss = loss_source + config.trade_off * loss_target
+            if shapelet_alignment is not None and step % shapelet_alignment.step_interval == 0:
+                loss = loss + shapelet_alignment.weight * shapelet_alignment.loss(
+                    student, teacher, (pixels_t_weak, mask_t_weak, position_t_weak, extra_t_weak),
+                    pseudo_targets, pseudo_mask, target_to_source_shift)
             if structure is not None:
                 loss = loss + structure.sparse_loss()
+                if structure.alignment is not None:
+                    selected_extra = extra_t[pseudo_mask] if extra_t is not None else None
+                    loss = loss + structure.combination_loss(
+                        step, (pixels_t[pseudo_mask], mask_t[pseudo_mask], position_t[pseudo_mask], selected_extra),
+                        pseudo_targets[pseudo_mask], teacher_preds[pseudo_mask], target_to_source_shift)
+                if structure.calendar_alignment is not None:
+                    auxiliary = calendar.loss(student, teacher, structure.target_info, logits_target,
+                        weak_inputs, strong_inputs, pseudo_mask, teacher_preds, target_to_source_shift,
+                        sample_target_weak['label'], step)
+                    loss = loss + auxiliary
+                    name = 'whole_shapelet_aux' if structure.whole is not None else 'hierarchy_aux'
+                    structure.statistics[name] = float(auxiliary.detach())
+                    if structure.whole_train_ranker:
+                        from utils.whole_shapelet_rank import RANK_WEIGHT
+                        rank_source, rank_target = calendar.rank_supervision(weak_inputs, strong_inputs,
+                            pseudo_targets, pseudo_mask, sample_target_weak['label'], step)
+                        loss = loss + RANK_WEIGHT * (rank_source + rank_target)
+                        structure.statistics['rank_source'] = float(rank_source.detach())
+                        structure.statistics['rank_target'] = float(rank_target.detach())
+                if landmarks is not None:
+                    auxiliary = landmarks.loss(student, weak_inputs, strong_inputs, pseudo_mask, pseudo_targets,
+                        teacher_preds, structure.target_info, target_to_source_shift, sample_target_weak['label'], step)
+                    loss = loss + auxiliary
+                    structure.statistics['landmark_aux'] = float(auxiliary.detach())
+                if view_rank is not None:
+                    source_inputs = pixels_s, mask_s, position_s + source_to_target_shift, extra_s
+                    auxiliary = view_rank.loss(teacher, structure.source_info, structure.target_info,
+                        source_inputs, weak_inputs, strong_inputs, pseudo_mask, source_labels, pseudo_targets,
+                        sample_target_weak['label'], target_to_source_shift, step)
+                    loss = loss + auxiliary
+                    structure.statistics['view_rank_aux'] = float(auxiliary.detach())
                 if not torch.isfinite(loss):
                     raise FloatingPointError('Nonfinite structure TimeMatch loss')
                 structure.record_step(loss_source, loss_target, pseudo_conf, pseudo_mask)
@@ -344,11 +451,13 @@ def train_timematch(student, config, writer, val_loader, device, best_model_path
             if scheduler is not None:
                 scheduler.step()
             update_ema_variables(student, teacher, config.ema_decay)
+            if teacher_keep:
+                structure.update_teacher_selector(config.ema_decay)
 
             # Metrics
             loss_meter.update(loss.item())
             progress_bar.set_postfix(loss=f"{loss_meter.avg:.3f}")
-            if log_target_labels:
+            if monitor_pseudo_labels:
                 all_labels.extend(sample_target_weak['label'].tolist())
             all_pseudo_labels.extend(pseudo_targets.tolist())
             all_pseudo_mask.extend(pseudo_mask.tolist())
@@ -379,7 +488,7 @@ def train_timematch(student, config, writer, val_loader, device, best_model_path
         # Evaluate pseudo labels
         all_labels, all_pseudo_labels, all_pseudo_mask = np.array(all_labels), np.array(all_pseudo_labels), np.array(all_pseudo_mask)
         pseudo_count = all_pseudo_mask.sum()
-        if log_target_labels:
+        if monitor_pseudo_labels:
             conf_pseudo_f1 = sklearn.metrics.f1_score(all_labels[all_pseudo_mask], all_pseudo_labels[all_pseudo_mask], average='macro', zero_division=0)
             print(f"Teacher pseudo label F1 {conf_pseudo_f1:.3f} (n={pseudo_count})")
             writer.add_scalar("train/pseudo_f1", conf_pseudo_f1, epoch)
@@ -387,11 +496,29 @@ def train_timematch(student, config, writer, val_loader, device, best_model_path
             writer.add_scalar("train/pseudo_f1", conf_pseudo_f1, epoch)
         else:
             print(f'Teacher confident pseudo labels n={pseudo_count} (true-label monitoring disabled)')
+        if teacher_keep:
+            pseudo_correct = int((all_labels[all_pseudo_mask] == all_pseudo_labels[all_pseudo_mask]).sum())
+            print(f'TEACHER_KEEP_PSEUDO|epoch={epoch+1}|accepted={pseudo_count}|total={len(all_pseudo_mask)}'
+                  f'|correct={pseudo_correct}|accuracy={pseudo_correct/max(1, pseudo_count):.6f}', flush=True)
+        if combination_uda:
+            by_class = {}
+            for label, name in enumerate(config.classes):
+                current = all_labels == label
+                accepted = current & all_pseudo_mask
+                by_class[name] = dict(total=int(current.sum()), accepted=int(accepted.sum()),
+                                     correct=int((accepted & (all_pseudo_labels == label)).sum()))
+            print('COMBINATION_UDA_PSEUDO|' + json.dumps(dict(epoch=epoch+1, total=len(all_pseudo_mask),
+                accepted=int(pseudo_count), macro_f1=float(conf_pseudo_f1), by_class=by_class)), flush=True)
         writer.add_scalar("train/pseudo_count", pseudo_count, epoch)
+        if local_edit is not None:
+            local_edit.end_epoch(epoch+1, target_to_source_shift)
         if structure is not None:
             structure.end_epoch(epoch+1, target_to_source_shift)
         if imputation is not None:
             imputation.end_epoch(epoch+1, target_to_source_shift)
+        if shapelet_alignment is not None:
+            final_teacher = teacher if epoch+1 == config.epochs else None
+            shapelet_alignment.end_epoch(epoch+1, target_to_source_shift, final_teacher)
 
         if config.run_validation:
             if config.output_student:
@@ -403,16 +530,24 @@ def train_timematch(student, config, writer, val_loader, device, best_model_path
 
         if diagnostic is not None:
             diagnostic.capture(epoch + 1, student, source_to_target_shift, target_to_source_shift)
+        if combination_uda:
+            structure.capture(epoch + 1)
 
     # Always export the final model; validation never selects the test weights.
     if config.output_student:
         packet = {'state_dict': student.state_dict(), 'role': 'student', 'completed_epochs': config.epochs}
+        if getattr(student, 'adapter', None) is not None:
+            packet.update(adapter_target_only=student.adapter_target_only,
+                          source_to_target_shift=source_to_target_shift,
+                          target_to_source_shift=target_to_source_shift)
         if structure is not None:
             packet.update(selector_state_dict=structure.selector.state_dict(),
                           source_to_target_shift=source_to_target_shift,
                           target_to_source_shift=target_to_source_shift, variant=config.variant,
                           structure_initial_sha256=config.structure_checkpoint_sha256,
                           original_source_checkpoint_sha256=config.original_source_checkpoint_sha256)
+            if teacher_keep:
+                packet['teacher_selector_state_dict'] = structure.teacher_selector.state_dict()
         if imputation is not None:
             packet.update(imputer_state_dict=imputation.imputer.state_dict(),
                           source_to_target_shift=source_to_target_shift,
@@ -507,6 +642,9 @@ def get_data_loaders(splits, config, balance_source=True):
     )
 
     # For mean teacher training
+    generator = None
+    if getattr(config, 'followup_landmark', None):
+        generator = torch.Generator().manual_seed(config.seed)
     target_loader_weak_strong = data.DataLoader(
         target_dataset_weak_strong,
         num_workers=config.num_workers,
@@ -514,6 +652,7 @@ def get_data_loaders(splits, config, balance_source=True):
         shuffle=True,
         pin_memory=True,
         drop_last=True,
+        generator=generator,
     )
 
     print(f'size of source dataset: {len(source_dataset)} ({len(source_loader)} batches)')
@@ -569,6 +708,10 @@ def estimate_temporal_shift(
             labels.extend(sample['label'].tolist())
         pixels, valid_pixels, positions, extra = to_cuda(sample, device)
         spatial_feats = model.spatial_encoder.forward(pixels, valid_pixels, extra)
+        if getattr(model, 'adapter', None) is not None:
+            # The Adapter depends on relative dates, so a uniform shift can be
+            # applied after computing its output once for all candidates.
+            spatial_feats = model.adapt_features(spatial_feats, positions, domain='target')
         shift_logits = torch.stack([model.decoder(model.temporal_encoder(spatial_feats, positions + shift)) for shift in shifts], dim=1)
         shift_probs = F.softmax(shift_logits, dim=2)
         shift_softmaxes.append(shift_probs)

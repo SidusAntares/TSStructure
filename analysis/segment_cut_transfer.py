@@ -48,9 +48,12 @@ def collect_observations(model, selector, job, dataset, index, shift, args):
     _, _, info = structure_forward(model, selector, pixels.float(), mask.float(),
                                    dates.long()+shift, extra.float(), **forward_options(job))
     valid = info['valid_time'][0]
+    count = int(info['candidate_count'][0])
     return dict(parcel=int(sample['parcel_index']), dates=dates[0, valid].cpu().numpy(),
                 segments=info['segments'][0, valid].cpu().numpy(),
-                gate=info['gate'][0, 0].cpu().numpy().astype(bool),
+                gate=info['gate'][0, 0, :count].cpu().numpy().astype(bool),
+                probabilities=(info['probabilities'][0, 0, :count].cpu().numpy()
+                               if 'probabilities' in info else None),
                 features=info['features'][0, valid].cpu().numpy())
 
 
@@ -87,16 +90,18 @@ def plot_class(sources, target, path, title, keep_fraction):
         for cut in edges[1:-1]:
             ax.axvline(cut, color=color, ls='--', lw=.9, alpha=.55)
 
-    fig, axes = plt.subplots(1+len(sources), 1, figsize=(12, 2.5+1.85*len(sources)),
+    fig, axes = plt.subplots(int(target is not None)+len(sources), 1, figsize=(12, 2.5+1.85*len(sources)),
                              sharex=True, sharey=True, constrained_layout=True)
-    trace(axes[0], sources[0], f"Source {sources[0]['parcel']}", '#1565c0')
-    trace(axes[0], target, f"Target {target['parcel']}", '#d86018', row=1)
-    axes[0].set_title('Cross-domain comparison', loc='left')
-    axes[0].legend(loc='upper right', ncol=2)
+    axes = np.atleast_1d(axes)
+    if target is not None:
+        trace(axes[0], sources[0], f"Source {sources[0]['parcel']}", '#1565c0')
+        trace(axes[0], target, f"Target {target['parcel']}", '#d86018', row=1)
+        axes[0].set_title('Cross-domain comparison', loc='left')
+        axes[0].legend(loc='upper right', ncol=2)
     overlaps = [value for a, b in combinations(sources, 2)
                 if (value := retained_overlap(a, b)) is not None]
     summary = f'mean kept-day IoU {np.mean(overlaps):.2f}' if overlaps else 'kept-day IoU N/A'
-    for i, (ax, packet) in enumerate(zip(axes[1:], sources)):
+    for i, (ax, packet) in enumerate(zip(axes[int(target is not None):], sources)):
         original = packet.get('initial')
         trace(ax, packet, 'Source', '#1565c0', row=int(original is not None))
         candidate_count = int(packet['segments'][-1])+1
@@ -130,7 +135,7 @@ def plot_class(sources, target, path, title, keep_fraction):
     plt.close(fig)
 
 
-def make_images(job, args):
+def make_images(job, args, *, phase=None):
     refinement = getattr(args, 'mode', None) == 'refined_plots'
     model, selector, checkpoint, train, source, target = load_job(job, args, sample_pixels=refinement)
     replay = load_refinement(job, model, selector, args) if refinement else None
@@ -145,6 +150,9 @@ def make_images(job, args):
     mean, component = fit_projection(features)
     target_origin = (_date(target.metadata['start_date']) - _date(source.metadata['start_date'])).days
     output = Path(args.output_dir) / job['route'] / job['task']
+    if phase:
+        output /= phase
+    consistency_rows = []
     for label, name in enumerate(job['config']['classes']):
         source_pool, target_pool = source_and_target_pools(source, target, label, args.seed)
         if not len(source_pool) or not len(target_pool):
@@ -154,19 +162,43 @@ def make_images(job, args):
             traces = [refined_source_trace(model, selector, job, source, i, args, replay)
                       for i in source_pool[:args.source_samples]]
         else:
-            traces = [collect_observations(model, selector, job, source, i,
-                       checkpoint['source_to_target_shift'], args) for i in source_pool[:args.source_samples]]
+            pool_size = 16 if phase else args.source_samples
+            observations = [collect_observations(model, selector, job, source, i,
+                            checkpoint.get('source_to_target_shift', 0), args) for i in source_pool[:pool_size]]
+            if phase:
+                consistency_rows.append(heldout_consistency(name, observations))
+            traces = observations[:args.source_samples]
         target_trace = collect_observations(model, selector, job, target, target_pool[0], 0, args)
         target_trace['dates'] = target_trace['dates'] + target_origin
         for packet in (*traces, target_trace):
             packet['curve'] = (packet['features'] - mean) @ component
         safe_name = re.sub(r'[^A-Za-z0-9_-]+', '_', name)
         path = output / f'{label:02d}_{safe_name}.png'
-        plot_class(traces, target_trace, path, f'{job["route"]} / {job["task"]} / {name} / Student epoch20',
+        title = f'{job["route"]} / {job["task"]} / {name} / {phase or "Student"} epoch20'
+        plot_class(traces, target_trace, path, title,
                    args.keep_fraction)
         print(f'PLOT_SAVED {path}', flush=True)
         if refinement:
             report_class_edits(job['task'], name, traces)
+    return consistency_rows
+
+
+def heldout_consistency(class_name, observations):
+    from utils.segment_consistency import match_segments, segment_descriptors
+
+    descriptors = [segment_descriptors(obs['dates'], obs['features'], obs['segments']) for obs in observations]
+    differences, overlaps = [], []
+    for i, j in combinations(range(len(observations)), 2):
+        left, right = observations[i], observations[j]
+        differences.extend(abs(left['probabilities'][a]-right['probabilities'][b])
+                           for a, b, _ in match_segments(descriptors[i], descriptors[j]))
+        iou = retained_overlap(left, right)
+        if iou is not None:
+            overlaps.append(iou)
+    return dict(class_name=class_name, parcels=';'.join(str(obs['parcel']) for obs in observations),
+                matched_segments=len(differences), iou_pairs=len(overlaps),
+                mean_probability_gap=float(np.mean(differences)) if differences else None,
+                mean_kept_interval_iou=float(np.mean(overlaps)) if overlaps else None)
 
 
 def report_class_edits(task, name, traces):

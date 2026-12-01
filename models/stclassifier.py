@@ -37,6 +37,8 @@ class PseLTae(nn.Module):
         mlp4=[128, 64, 32],
         num_classes=20,
         max_temporal_shift=100,
+        temporal_adapter=False,
+        adapter_target_only=False,
     ):
         super(PseLTae, self).__init__()
         if with_extra:
@@ -62,8 +64,18 @@ class PseLTae(nn.Module):
             max_temporal_shift=max_temporal_shift,
         )
         self.decoder = get_decoder(mlp4, num_classes)
+        self.adapter = None
+        self.adapter_target_only = adapter_target_only
+        if temporal_adapter:
+            from models.temporal_adapter import TemporalAdapter
+            self.adapter = TemporalAdapter(width=mlp2[-1])
 
-    def forward(self, pixels, mask, positions, extra, return_feats=False):
+    def adapt_features(self, features, positions, valid=None, *, domain='target'):
+        if self.adapter is None or (self.adapter_target_only and domain == 'source'):
+            return features
+        return self.adapter(features, positions, valid)
+
+    def forward(self, pixels, mask, positions, extra, return_feats=False, *, domain='target'):
         """
         Args:
            input(tuple): (Pixel-Set, Pixel-Mask) or ((Pixel-Set, Pixel-Mask), Extra-features)
@@ -73,6 +85,7 @@ class PseLTae(nn.Module):
            Extra-features : Batch_size x Sequence length x Number of features
         """
         spatial_feats = self.spatial_encoder(pixels, mask, extra)
+        spatial_feats = self.adapt_features(spatial_feats, positions, domain=domain)
         temporal_feats = self.temporal_encoder(spatial_feats, positions)
         logits = self.decoder(temporal_feats)
         if return_feats:

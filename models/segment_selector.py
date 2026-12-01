@@ -26,7 +26,10 @@ from torch import nn
 
 DETACHED_DROP_PROTOCOL = 'inshape_drop_proxy_detached_v1'
 CONTEXT_DROP_PROTOCOL = 'inshape_drop_proxy_context_v1'
-DETACHED_DROP_PROTOCOLS = (DETACHED_DROP_PROTOCOL, CONTEXT_DROP_PROTOCOL)
+COUNT_DROP_PROTOCOL = 'inshape_drop_proxy_count_v1'
+COUNT_EMPTY_DROP_PROTOCOL = 'inshape_drop_proxy_count_empty_v1'
+COUNT_DROP_PROTOCOLS = (COUNT_DROP_PROTOCOL, COUNT_EMPTY_DROP_PROTOCOL)
+DETACHED_DROP_PROTOCOLS = (DETACHED_DROP_PROTOCOL, CONTEXT_DROP_PROTOCOL, *COUNT_DROP_PROTOCOLS)
 DROP_PROXY_PROTOCOLS = ('inshape_drop_proxy_v1', *DETACHED_DROP_PROTOCOLS)
 DROP_PROTOCOLS = ('inshape_drop_v1', *DROP_PROXY_PROTOCOLS)
 
@@ -146,7 +149,18 @@ class SegmentSelector(nn.Module):
         valid = segments >= 0
         if not valid.any(-1).all():
             raise ValueError('Each sequence requires at least one segment')
-        batch, time, _ = features.shape
+        embeddings, membership, lengths, valid_segments, count = self.encode_segments(features, segments)
+        batch = features.size(0)
+        if self.protocol == CONTEXT_DROP_PROTOCOL:
+            context, _ = self.segment_context(embeddings, embeddings, embeddings,
+                                              key_padding_mask=~valid_segments, need_weights=False)
+            embeddings = embeddings + context.masked_fill(~valid_segments[..., None], 0.)
+        return self._score_segments(features, attention, segments, variant, deterministic, head_count,
+                                    valid, batch, embeddings, membership, lengths, valid_segments, count)
+
+    def encode_segments(self, features, segments):
+        valid = segments >= 0
+        batch = features.size(0)
         count = segments.max(-1).values + 1
         maximum = int(count.max())
         candidates = torch.arange(maximum, device=features.device)
@@ -165,10 +179,10 @@ class SegmentSelector(nn.Module):
         content = self.encoder(tokens, src_key_padding_mask=pad)[:, 0]
         embeddings = features.new_zeros(batch, maximum, content.size(-1))
         embeddings[valid_segments] = content
-        if self.protocol == CONTEXT_DROP_PROTOCOL:
-            context, _ = self.segment_context(embeddings, embeddings, embeddings,
-                                              key_padding_mask=~valid_segments, need_weights=False)
-            embeddings = embeddings + context.masked_fill(~valid_segments[..., None], 0.)
+        return embeddings, membership, lengths, valid_segments, count
+
+    def _score_segments(self, features, attention, segments, variant, deterministic, head_count,
+                        valid, batch, embeddings, membership, lengths, valid_segments, count):
         if self.protocol in ('legacy', 'inshape_attention_coverage_v1'):
             mass = torch.einsum('bht,bkt->bhk', attention.detach(), membership.to(attention.dtype))
             fraction = lengths.to(features.dtype) / valid.sum(-1, keepdim=True)
@@ -201,8 +215,14 @@ class SegmentSelector(nn.Module):
         gate = gate * valid_segments[:, None]
         unrepaired_points = torch.einsum('bhk,bkt->bht', gate, membership.to(gate.dtype))
         raw_coverage = (unrepaired_points.sum(-1)/valid.sum(-1)[:, None]).mean()
-        sparse = (probability.sum(-1).mean() if self.protocol == 'legacy'
+        sparse = (probability.sum(-1).mean() if self.protocol in ('legacy', *COUNT_DROP_PROTOCOLS)
                   else (2*raw_coverage.detach()-1)*raw_coverage)
+        count_info = {}
+        if self.protocol in COUNT_DROP_PROTOCOLS:
+            empty_probability = (1 - probability[:, 0]).prod(dim=-1)
+            count_info['empty_probability'] = empty_probability.detach()
+            if self.protocol == COUNT_EMPTY_DROP_PROTOCOL:
+                count_info['empty_loss'] = selector_only_loss(empty_probability.mean(), self.parameters())
         empty = gate.detach().sum(-1) == 0
         best = probability.detach().masked_fill(~valid_segments[:, None], -1).argmax(-1)
         repair = torch.zeros_like(gate).scatter_(-1, best[..., None], 1.)
@@ -210,9 +230,10 @@ class SegmentSelector(nn.Module):
         gate = gate + repair * empty[..., None]
         point_mask = torch.einsum('bhk,bkt->bht', gate, membership.to(gate.dtype))
         return dict(gate=gate, probabilities=probability, point_mask=point_mask,
+                    keep_logits=logits[:, 0, :, 1]-logits[:, 0, :, 0],
                     sparse_loss=selector_only_loss(sparse, self.parameters()), segments=segments,
                     raw_coverage=raw_coverage.detach(), sparse_coefficient=(2*raw_coverage.detach()-1),
                     valid_segments=valid_segments, valid_time=valid,
                     fallback_rate=empty.float().mean(), repaired=empty,
                     selected_count=gate.detach().sum(-1), candidate_count=count,
-                    coverage=point_mask.detach().sum(-1)/valid.sum(-1)[:, None])
+                    coverage=point_mask.detach().sum(-1)/valid.sum(-1)[:, None], **count_info)

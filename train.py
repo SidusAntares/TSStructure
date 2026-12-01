@@ -52,6 +52,9 @@ def main(config):
         config.val_ratio,
         config.test_ratio,
     )
+    if not config.closed_set and not config.eval and config.method is None and config.source == config.target:
+        with open(os.path.join(config.output_dir, 'original_data_protocol.json'), 'w') as stream:
+            json.dump(dict(source=config.source, classes=config.classes), stream)
 
     if config.overall:
         overall_performance(config)
@@ -70,7 +73,9 @@ def main(config):
         val_loader, test_loader = create_evaluation_loaders(config.target, splits, config, sample_pixels_val)
 
         if config.model == 'pseltae':
-            model = PseLTae(input_dim=config.input_dim, num_classes=config.num_classes, with_extra=config.with_extra)
+            model = PseLTae(input_dim=config.input_dim, num_classes=config.num_classes, with_extra=config.with_extra,
+                           temporal_adapter=getattr(config, 'temporal_adapter', False),
+                           adapter_target_only=getattr(config, 'adapter_target_only', False))
         elif config.model == 'psetae':
             model = PseTae(input_dim=config.input_dim, num_classes=config.num_classes, with_extra=config.with_extra)
         elif config.model == 'psetcnn':
@@ -97,7 +102,15 @@ def main(config):
 
             writer = SummaryWriter(log_dir=f'{config.tensorboard_log_dir}_fold{fold_num}', purge_step=0)
             if config.method == 'timematch':
-                train_timematch(model, config, writer, val_loader, device, best_model_path, fold_num, splits)
+                extensions = {}
+                if getattr(config, 'shapelet_finetune_dir', None):
+                    from utils.shapelet_adapter_uda import ShapeletAlignment
+                    extensions['shapelet_alignment'] = ShapeletAlignment(config, splits, fold_num)
+                if getattr(config, 'local_edit_refinement', None):
+                    from utils.shapelet_local_edit_uda import LocalEditTraining
+                    extensions['local_edit'] = LocalEditTraining(config, splits, fold_num)
+                train_timematch(model, config, writer, val_loader, device, best_model_path, fold_num, splits,
+                                **extensions)
             elif config.method == 'dann':
                 train_dann(model, config, writer, val_loader, device, best_model_path, fold_num, splits)
             elif config.method == 'mmd':
@@ -666,7 +679,38 @@ if __name__ == '__main__':
     timematch.add_argument("--evidence_source_min_contribution", type=float, default=0.05)
     timematch.add_argument("--evidence_source_rank_gap", type=float, default=0.20)
 
+    parser.add_argument('--temporal_adapter', action='store_true')
+    timematch.add_argument('--shapelet_finetune_dir')
+    timematch.add_argument('--shapelet_reference_only', action='store_true',
+                           help='Use the refinement for segment references only; initialize UDA from --weights')
+    timematch.add_argument('--adapter_target_only', action='store_true',
+                           help='Route source examples around the Adapter during TimeMatch UDA')
+    timematch.add_argument('--local_edit_refinement')
+    timematch.add_argument('--local_edit_alpha', type=float, default=.10)
+    timematch.add_argument('--local_edit_margin', type=float, default=.05)
+    timematch.add_argument('--local_edit_max_targets', type=int, default=16)
+    timematch.add_argument('--dump_val_logits', action='store_true')
     cfg = parser.parse_args()
+    if cfg.temporal_adapter and (cfg.model != 'pseltae' or cfg.method not in (None, 'timematch')
+                                 or getattr(cfg, 'm1', False)
+                                 or getattr(cfg, 'evidence_mode', 'off') != 'off'):
+        parser.error('--temporal_adapter requires PSE-LTAE Source or TimeMatch training')
+    if getattr(cfg, 'shapelet_finetune_dir', None) and (
+            not cfg.temporal_adapter or not cfg.strict_final_student or not cfg.output_student):
+        parser.error('--shapelet_finetune_dir requires the temporal Adapter and final Student evaluation')
+    if getattr(cfg, 'shapelet_reference_only', False) and not cfg.shapelet_finetune_dir:
+        parser.error('--shapelet_reference_only requires --shapelet_finetune_dir')
+    if getattr(cfg, 'adapter_target_only', False) and (not cfg.temporal_adapter or not cfg.domain_specific_bn):
+        parser.error('--adapter_target_only requires the temporal Adapter and separate domain passes')
+    if getattr(cfg, 'local_edit_refinement', None):
+        if (cfg.temporal_adapter or cfg.model != 'pseltae' or not cfg.closed_set
+                or not cfg.domain_specific_bn or cfg.with_shift_aug or cfg.evidence_mode != 'off'
+                or not cfg.use_focal_loss or not cfg.strict_final_student or not cfg.output_student):
+            parser.error('Local edit requires original closed-set PSE-LTAE TimeMatch with separate domain passes, '
+                         'Focal Loss, no random date shift, and final Student evaluation')
+        if (not 0 < cfg.local_edit_alpha <= 1 or not np.isfinite(cfg.local_edit_margin)
+                or cfg.local_edit_margin < 0 or cfg.local_edit_max_targets < 1):
+            parser.error('Invalid local edit alpha, margin or target budget')
 
 
     # Setup folders based on name

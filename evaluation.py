@@ -1,4 +1,6 @@
 import os
+from pathlib import Path
+import json
 import numpy as np
 import torch
 import torch.backends.cudnn
@@ -9,6 +11,9 @@ from utils.train_utils import AverageMeter, progress_bar_disabled, to_cuda
 
 
 def validation(best_f1, best_model_path, config, criterion, device, epoch, model, val_loader, writer, temporal_shift=None):
+    logits_path = None
+    if getattr(config, 'dump_val_logits', False):
+        logits_path = Path(config.fold_dir) / 'val_logits' / f'epoch{epoch+1:02d}.npz'
     val_metrics = evaluation(
         model,
         val_loader,
@@ -18,6 +23,7 @@ def validation(best_f1, best_model_path, config, criterion, device, epoch, model
         mode='val',
         temporal_shift=temporal_shift,
         progress_bar=getattr(config, "progress_bar", "auto"),
+        logits_path=logits_path,
     )
     val_loss, val_acc, val_f1, val_kappa = val_metrics['loss'], val_metrics['accuracy'], val_metrics['macro_f1'], val_metrics['kappa']
     writer.add_scalar('val/loss', val_loss, global_step=epoch)
@@ -46,8 +52,10 @@ def evaluation(
     mode='val',
     temporal_shift=None,
     progress_bar='auto',
+    logits_path=None,
 ):
     y_true, y_pred = [], []
+    logits_rows, parcels = [], []
 
     loss_meter = AverageMeter()
 
@@ -68,6 +76,9 @@ def evaluation(
             logits = model.forward(pixels, valid_pixels, positions, extra)
 
         predictions = logits.argmax(dim=1)
+        if logits_path is not None:
+            logits_rows.append(logits.cpu().numpy())
+            parcels.extend(sample['parcel_index'].tolist())
 
         if criterion is not None:
             loss = criterion(logits, target)
@@ -85,5 +96,16 @@ def evaluation(
         'classification_report': sklearn.metrics.classification_report(y_true, y_pred, labels=list(range(len(class_names))), target_names=class_names, zero_division=0),
         'confusion_matrix': sklearn.metrics.confusion_matrix(y_true, y_pred, labels=list(range(len(class_names)))),
    }
+    if logits_path is not None:
+        logits_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(logits_path, logits=np.concatenate(logits_rows), parcel_index=np.asarray(parcels),
+                            labels=y_true, classes=np.asarray(class_names))
+        labels = list(range(len(class_names)))
+        report = sklearn.metrics.classification_report(y_true, y_pred, labels=labels,
+                    target_names=class_names, zero_division=0, output_dict=True)
+        record = dict(accuracy=float(metrics['accuracy']),
+                      macro_f1_fixed_classes=float(report['macro avg']['f1-score']),
+                      by_class={name: report[name] for name in class_names})
+        logits_path.with_suffix('.json').write_text(json.dumps(record, indent=2), encoding='utf-8')
 
     return metrics

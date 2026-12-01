@@ -32,7 +32,7 @@ def validate_original_source(leaf, source):
     """Reuse the stdlib-only archive validator and validate its class protocol."""
     from train_segment_timematch import validate_source
     leaf = Path(leaf)
-    config = SimpleNamespace(weights=str(leaf), source=source)
+    config = SimpleNamespace(weights=str(leaf), source=source, closed_set=True)
     validate_source(config)
     archived = json.loads((leaf / 'train_config.json').read_text(encoding='utf-8'))
     protocol = json.loads((leaf / 'closed_set_protocol.json').read_text(encoding='utf-8'))

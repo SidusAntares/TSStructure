@@ -222,10 +222,24 @@ def load_job(job, args, sample_pixels=True):
     model = PseLTae(input_dim=config.get('input_dim', 10), num_classes=len(config['classes']),
                    with_extra=config.get('with_extra', False)).to(args.device).eval()
     model.load_state_dict(packet['state_dict'], strict=True)
-    selector = SegmentSelector(width=config.get('selector_width', 64),
-                               heads=config.get('selector_heads', 4),
-                               dropout=config.get('selector_dropout', 0.),
-                               protocol=config.get('selector_protocol', 'legacy')).to(args.device).eval()
+    if config.get('segment_combinations', False):
+        from models.segment_combinations import CombinationSelector
+        guarded = config.get('combination_guarded', False)
+        if (packet.get('segment_combinations') is not True or packet.get('completed_epochs') != config['epochs']
+                or packet.get('combination_guarded', False) != guarded):
+            raise ValueError(f"Expected final combination Selector checkpoint: {job['checkpoint']}")
+        selector = CombinationSelector(config['selector_width'], config['selector_heads'],
+                                       config['selector_dropout'], guarded=guarded).to(args.device).eval()
+    elif config.get('delete_stop', False):
+        from models.segment_delete_stop import DeleteStopSelector
+        selector = DeleteStopSelector(config['selector_width'], config['selector_heads'],
+                                      config['selector_dropout'], safety=config.get('delete_stop_safety', False),
+                                      safety_threshold=config.get('delete_safety_threshold', .50)).to(args.device).eval()
+    else:
+        selector = SegmentSelector(width=config.get('selector_width', 64),
+                                   heads=config.get('selector_heads', 4),
+                                   dropout=config.get('selector_dropout', 0.),
+                                   protocol=config.get('selector_protocol', 'legacy')).to(args.device).eval()
     selector.load_state_dict(packet['selector_state_dict'], strict=True)
     def transform(sample):
         if sample_pixels:
@@ -233,7 +247,7 @@ def load_job(job, args, sample_pixels=True):
         return Normalize()(sample)
     def dataset(domain, part):
         return PixelSetData(args.data_root, domain, config['classes'], transform=transform,
-                            indices=dataset_indices(job, domain, part), closed_set=True,
+                            indices=dataset_indices(job, domain, part), closed_set=config.get('closed_set', True),
                             with_extra=config.get('with_extra', False), combine_spring_and_winter=False)
     return model, selector, packet, dataset(config['source'], 'train'), dataset(config['source'], 'test'), dataset(config['target'], 'test')
 
