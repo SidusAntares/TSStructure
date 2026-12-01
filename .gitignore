@@ -10,3 +10,6 @@ data/
 /sync_to_server.sh
 logs/
 docs/
+/tests/
+/.pytest_*/
+/test_artifacts/
